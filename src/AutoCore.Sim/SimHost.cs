@@ -1,6 +1,7 @@
 using AutoCore.Game.Chat;
 using AutoCore.Game.Entities;
 using AutoCore.Sim.Clone;
+using AutoCore.Sim.Worker;
 using AutoCore.Utils;
 
 namespace AutoCore.Sim;
@@ -17,6 +18,7 @@ public sealed class SimHost
     private readonly Collision.MapCollisionWorlds _collisionWorlds = new();
     private readonly CloneManager _cloneManager;
     private readonly Npc.NpcVehicleSimManager _npcVehicles;
+    private readonly GhostNearbyService _ghostNearby = new();
 
     public SimHost()
     {
@@ -91,6 +93,41 @@ public sealed class SimHost
     {
         _cloneManager.Tick(nowMs, dt);
         _npcVehicles.Tick(nowMs, dt);
+        try
+        {
+            _ghostNearby.Tick();
+        }
+        catch (Exception ex)
+        {
+            Logger.WriteException(LogType.Error, "SimHost.GhostNearby", ex);
+        }
+    }
+
+    /// <summary>
+    /// /ghostnearby. Opt-in stays off until <see cref="ConfigureWorker"/> enables it.
+    /// </summary>
+    public string ToggleGhostNearby(Character character)
+    {
+        try
+        {
+            return _ghostNearby.Toggle(character);
+        }
+        catch (Exception ex)
+        {
+            Logger.WriteException(LogType.Error, "SimHost.ToggleGhostNearby", ex);
+            return "Ghost nearby failed — see server log.";
+        }
+    }
+
+    /// <summary>Stops the ghost session and asks the background task to reap the worker. Does not wait.</summary>
+    public void ShutdownGhostNearby() => _ghostNearby.Shutdown();
+
+    /// <summary>Default off. An empty executable or game-data path leaves the command reporting not configured.</summary>
+    public static void ConfigureWorker(bool enabled, string executable, string gameData)
+    {
+        WorkerPipeSettings.Enabled = enabled;
+        WorkerPipeSettings.ExecutablePath = executable ?? string.Empty;
+        WorkerPipeSettings.GameDataPath = gameData ?? string.Empty;
     }
 
     /// <summary>
@@ -193,5 +230,6 @@ public sealed class SimHost
         CloneCommandControl.TryStartPath = Instance.StartClonePath;
         CloneCommandControl.TrySetPathSpeed = Instance.SetPathSpeed;
         AutoCore.Game.Npc.NpcVehicleSimControl.TrySimDrive = Instance.TryAdoptNpcVehicle;
+        GhostNearbyCommandControl.TryToggle = Instance.ToggleGhostNearby;
     }
 }

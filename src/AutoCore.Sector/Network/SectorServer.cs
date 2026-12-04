@@ -99,8 +99,10 @@ public partial class SectorServer : BaseServer, ILoopable
 
         RegisterSectorLoopControl();
 
-        // /clone routes through AutoCore.Game's CloneCommandControl seam into AutoCore.Sim.
+        // /clone and /ghostnearby route through AutoCore.Game seams into AutoCore.Sim.
         AutoCore.Sim.SimHost.InstallCommandHook();
+        var workerData = string.IsNullOrWhiteSpace(Config.SimWorkerGameData) ? Config.GamePath : Config.SimWorkerGameData;
+        AutoCore.Sim.SimHost.ConfigureWorker(Config.SimWorkerEnabled, Config.SimWorkerExecutable, workerData);
 
         Logger.WriteLog(LogType.Initialize, "The Sector server has been setup!");
     }
@@ -292,6 +294,7 @@ public partial class SectorServer : BaseServer, ILoopable
     {
         Logger.WriteLog(LogType.None, "Shutting down the server...");
 
+        AutoCore.Sim.SimHost.Instance.ShutdownGhostNearby();
         _devControlServer?.Stop();
         _devControlServer = null;
 

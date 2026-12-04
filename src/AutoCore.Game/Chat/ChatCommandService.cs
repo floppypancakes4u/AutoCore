@@ -103,6 +103,10 @@ public sealed class ChatCommandService
             case "/clonePathSpeed":
                 return ClonePathSpeed(character, parts.Length > 1 ? parts[1] : null);
 
+            case "/ghostnearby":
+            case "/ghostNearby":
+                return ToggleGhostNearby(character);
+
             case "/showMissions":
             case "/showmissions":
                 return ShowMissions(character);
@@ -337,6 +341,19 @@ public sealed class ChatCommandService
             return new ChatCommandExecutionResult(true, "Clone simulation is unavailable on this server.");
 
         return new ChatCommandExecutionResult(true, toggle(character, countArg));
+    }
+
+    /// <summary>
+    /// Start or stop one native-worker ghost of the nearest routed vehicle. The session lives
+    /// in AutoCore.Sim; the sector host wires <see cref="GhostNearbyCommandControl.TryToggle"/>.
+    /// </summary>
+    private static ChatCommandExecutionResult ToggleGhostNearby(Character character)
+    {
+        var toggle = GhostNearbyCommandControl.TryToggle;
+        if (toggle == null)
+            return new ChatCommandExecutionResult(true, "Ghost nearby is unavailable on this server.");
+
+        return new ChatCommandExecutionResult(true, toggle(character));
     }
 
     /// <summary>/clonetrim &lt;metres&gt; — live clone height trim; see CloneCommandControl.</summary>

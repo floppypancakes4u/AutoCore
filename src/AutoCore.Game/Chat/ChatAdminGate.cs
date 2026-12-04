@@ -95,6 +95,7 @@ public static class ChatAdminGate
         "/cloneteleport", "/cloneTeleport", "/clonetp",
         "/clonestartpath", "/cloneStartPath",
         "/clonepathspeed", "/clonePathSpeed",
+        "/ghostnearby", "/ghostNearby",
 
         // Moderation
         "/kick",

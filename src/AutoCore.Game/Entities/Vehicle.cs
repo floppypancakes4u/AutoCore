@@ -31,9 +31,14 @@ public class Vehicle : SimpleObject
     #region Properties
     #region Database Vehicle Data
     private VehicleData DBData { get; set; }
+    private string _displayName;
 
     // NPC vehicles have no DB row (no owning character); fall back to defaults rather than NPE.
-    public string Name => DBData?.Name ?? string.Empty;
+    // A display name overrides the row so a spawned ghost can read GHOSTGHOST on the wire
+    // without inserting a VehicleData row the character database would save.
+    public string Name => _displayName ?? DBData?.Name ?? string.Empty;
+
+    internal void SetDisplayName(string name) => _displayName = name;
     public uint PrimaryColor => DBData?.PrimaryColor ?? 0u;
     public uint SecondaryColor => DBData?.SecondaryColor ?? 0u;
     public byte Trim => DBData?.Trim ?? (byte)0;
