@@ -29,6 +29,10 @@ public sealed class SimPipeCodecTests
         Assert.AreEqual(4.5f, decodedStart.Start.Velocity.X);
         Assert.AreEqual(0, decodedStart.Start.Layer);
         Assert.IsFalse(decodedStart.Start.Reversing);
+        Assert.AreEqual(-1, decodedStart.Start.ExtraPathId);
+        Assert.IsFalse(decodedStart.Start.Road);
+        Assert.AreEqual(0, decodedStart.Start.WheelsetCbid);
+        Assert.AreEqual(0, decodedStart.Start.Prefixes.Length);
 
         var hello = SimPipeCodec.Encode(SampleHello(session: 4));
         Assert.IsTrue(SimPipeCodec.TryDecode(hello, out var decodedHello, out var helloFault));
@@ -127,6 +131,53 @@ public sealed class SimPipeCodecTests
         Assert.IsFalse(SimPipeCodec.TryAcceptReply(
             bytes, 9, 5, SimPipeMessageType.Snapshot, out _, out var fault));
         Assert.AreEqual(SimPipeFault.StaleTick, fault);
+    }
+
+    [TestMethod]
+    public void RoundTrip_StartTrailerAndPursuitStep()
+    {
+        var start = SampleStart(session: 3, tick: 0);
+        start.Start.ExtraPathId = 7;
+        start.Start.Reversing = true;
+        start.Start.Road = true;
+        start.Start.WheelsetCbid = 830002;
+        start.Start.Prefixes = new[] { 11, 22 };
+
+        Assert.IsTrue(SimPipeCodec.TryDecode(SimPipeCodec.Encode(start), out var decoded, out var fault));
+        Assert.AreEqual(SimPipeFault.None, fault);
+        Assert.AreEqual(7, decoded.Start.ExtraPathId);
+        Assert.IsTrue(decoded.Start.Reversing);
+        Assert.IsTrue(decoded.Start.Road);
+        Assert.AreEqual(830002, decoded.Start.WheelsetCbid);
+        CollectionAssert.AreEqual(new[] { 11, 22 }, decoded.Start.Prefixes);
+
+        var chasing = new SimPipeFrame
+        {
+            Version = SimPipeCodec.Version,
+            Type = SimPipeMessageType.Step,
+            SessionId = 3,
+            Tick = 4,
+            Pursuit = new SimPipePursuit { HasTarget = true, Position = new Vector3(30f, 4f, 5f) },
+        };
+        Assert.IsTrue(SimPipeCodec.TryDecode(SimPipeCodec.Encode(chasing), out var step, out var stepFault));
+        Assert.AreEqual(SimPipeFault.None, stepFault);
+        Assert.IsTrue(step.Pursuit.HasTarget);
+        Assert.AreEqual(30f, step.Pursuit.Position.X);
+
+        var cleared = new SimPipeFrame
+        {
+            Version = SimPipeCodec.Version,
+            Type = SimPipeMessageType.Step,
+            SessionId = 3,
+            Tick = 5,
+        };
+        Assert.IsTrue(SimPipeCodec.TryDecode(SimPipeCodec.Encode(cleared), out var clear, out var clearFault));
+        Assert.AreEqual(SimPipeFault.None, clearFault);
+        Assert.IsNull(clear.Pursuit);
+
+        var shortStep = SimPipeCodec.Encode(chasing);
+        Assert.IsFalse(SimPipeCodec.TryDecode(shortStep.AsSpan(0, shortStep.Length - 4), out _, out var shortFault));
+        Assert.AreEqual(SimPipeFault.Truncated, shortFault);
     }
 
     private static SimPipeFrame SampleHello(uint session) => new()

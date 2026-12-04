@@ -56,6 +56,22 @@ public sealed class ShadowRouteSelectorTests
         Assert.IsNull(ShadowRouteSelector.Select(map, 0, default));
     }
 
+    [TestMethod]
+    public void Select_AcceptsARoadNodeWhenTheIdIsNotAMapPath()
+    {
+        var map = CreateMap();
+        AddPath(map, 10, new(-100, 0, 50), new(100, 0, 50));
+        AddVehicle(map, 101, 10, new(0, 0, 50));
+        var node = new RoadNode { UniqueId = 5092, Position = new Vector3(0, 0, 1) };
+        map.MapData.RoadNodes.Add(node);
+        var onRoad = AddVehicle(map, 202, 5092, new(0, 0, 1));
+
+        Assert.AreSame(onRoad, ShadowRouteSelector.Select(map, 0, default));
+        Assert.IsTrue(ShadowRouteSelector.TryResolve(map, onRoad, out var route));
+        Assert.IsTrue(route.Road);
+        Assert.IsNull(route.Path);
+    }
+
     private static SectorMap CreateMap() => SectorMap.CreateForTests(new ContinentObject
     {
         Id = 398,

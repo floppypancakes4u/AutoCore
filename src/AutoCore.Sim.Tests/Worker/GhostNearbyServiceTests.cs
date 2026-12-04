@@ -114,6 +114,10 @@ public sealed class GhostNearbyServiceTests
         Assert.AreEqual(10, peer.LastStart.Start.RouteId);
         Assert.AreEqual(2, peer.LastStart.Start.Points.Length);
         Assert.AreEqual(4.5f, peer.LastStart.Start.Velocity.X);
+        Assert.AreEqual(source.ExtraPathId, peer.LastStart.Start.ExtraPathId);
+        Assert.AreEqual(source.PathReversing, peer.LastStart.Start.Reversing);
+        Assert.AreEqual(source.PathIsRoad, peer.LastStart.Start.Road);
+        Assert.AreEqual(WheelsetCbid, peer.LastStart.Start.WheelsetCbid);
 
         var other = Caller(caller.Map, 2);
         var busy = service.Toggle(other);
@@ -124,6 +128,136 @@ public sealed class GhostNearbyServiceTests
         Assert.IsTrue(stopped.Contains("stopped", StringComparison.OrdinalIgnoreCase));
         Assert.IsNull(service.ActiveGhost);
         AssertSame(before, source);
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Toggle_SendsLiveWaypointRoadWheelsetAndPrefixes()
+    {
+        var (service, peer, caller, source, _) = Start(out _);
+        source.ExtraPathId = 7;
+        source.PathReversing = true;
+        source.PathIsRoad = true;
+        source.HandlingPrefixes = new[] { 11, 22 };
+
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+
+        Assert.AreEqual(7, peer.LastStart.Start.ExtraPathId);
+        Assert.IsTrue(peer.LastStart.Start.Reversing);
+        Assert.IsTrue(peer.LastStart.Start.Road);
+        Assert.AreEqual(WheelsetCbid, peer.LastStart.Start.WheelsetCbid);
+        CollectionAssert.AreEqual(new[] { 11, 22 }, peer.LastStart.Start.Prefixes);
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Toggle_UsesNpcPathIndexWhenExtraPathIdWasNeverSet()
+    {
+        var (service, peer, caller, source, _) = Start(out _);
+        source.ExtraPathId = -1;
+        source.PathReversing = true;
+        source.PathIsRoad = false;
+        source.NpcAi.PathIndex = 1;
+
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+
+        Assert.AreEqual(-1, source.ExtraPathId);
+        Assert.AreEqual(1, peer.LastStart.Start.ExtraPathId);
+        Assert.IsTrue(peer.LastStart.Start.Reversing);
+        Assert.IsFalse(peer.LastStart.Start.Road);
+        Assert.AreEqual(1, service.ActiveGhost.ExtraPathId);
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Toggle_AcceptsRoadNodeSourceWithoutAPolyline()
+    {
+        WorkerPipeSettings.Enabled = true;
+        var peer = new ScriptedPeer();
+        WorkerPipeSettings.Connect = () => peer;
+        var map = CreateMap("test_road");
+        var node = new RoadNode { UniqueId = 5092, Position = new Vector3(20f, 1f, 30f) };
+        node.NodeIds.Add(5093);
+        map.MapData.RoadNodes.Add(node);
+        map.MapData.RoadNodes.Add(new RoadNode { UniqueId = 5093, Position = new Vector3(40f, 1f, 30f) });
+        var source = new KillableVehicle
+        {
+            CoidCurrentPath = 5092,
+            Position = new Vector3(20f, 1f, 30f),
+            Rotation = new Quaternion(0, 0, 0, 1),
+            Layer = 0,
+            TemplateId = 606,
+            PatrolDistance = 15,
+            PathReversing = true,
+            ExtraPathId = -1,
+            PathIsRoad = false,
+            NpcAi = new NpcAiState { Profile = new CreatureAiProfile { AiCode = HBAICode.Driver }, PathIndex = 3 },
+        };
+        source.SetCoid(101, false);
+        source.LoadCloneBase(ChassisCbid);
+        source.SetupCBFields();
+        source.SetOwner(new Creature());
+        source.SetMap(map);
+        source.EnsureDefaultWheelSetForWire();
+        var caller = Caller(map, 7);
+        var service = new GhostNearbyService();
+
+        var message = service.Toggle(caller);
+        service.WaitForExchanges(2);
+
+        StringAssert.Contains(message, "tracking");
+        Assert.IsFalse(map.TryGetMapPath(5092, out _));
+        Assert.AreEqual(-1, source.ExtraPathId);
+        Assert.IsFalse(source.PathIsRoad);
+        Assert.IsTrue(peer.LastStart.Start.Road);
+        Assert.AreEqual(5092, peer.LastStart.Start.RouteId);
+        Assert.AreEqual(-1, peer.LastStart.Start.ExtraPathId);
+        Assert.IsTrue(peer.LastStart.Start.Reversing);
+        Assert.IsTrue(peer.LastStart.Start.Points.Length >= 2);
+        Assert.AreEqual(20f, peer.LastStart.Start.Points[0].Position.X);
+        Assert.AreEqual(40f, peer.LastStart.Start.Points[1].Position.X);
+        Assert.IsTrue(service.ActiveGhost.PathIsRoad);
+        Assert.AreEqual(5092, service.ActiveGhost.CoidCurrentPath);
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Tick_SendsPursuitWhileChasing_AndClearsItWhenTheTargetIsGone()
+    {
+        var (service, peer, caller, source, _) = Start(out _);
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+
+        var quarry = new Vehicle();
+        quarry.SetCoid(202, false);
+        quarry.Position = new Vector3(30f, 4f, 5f);
+        quarry.Layer = source.Layer;
+        quarry.SetMap(source.Map);
+        source.SetTargetObject(quarry);
+        source.NpcAi.CombatState = HBAICombatState.Engage;
+
+        service.Tick();
+        service.WaitForExchanges(3);
+
+        Assert.IsNotNull(peer.LastStep.Pursuit);
+        Assert.IsTrue(peer.LastStep.Pursuit.HasTarget);
+        Assert.AreEqual(30f, peer.LastStep.Pursuit.Position.X);
+        Assert.AreEqual(4f, peer.LastStep.Pursuit.Position.Y);
+        Assert.AreEqual(5f, peer.LastStep.Pursuit.Position.Z);
+
+        source.SetTargetObject(null);
+        source.NpcAi.CombatState = HBAICombatState.IdlePatrol;
+        source.NpcAi.PursuingThisTick = false;
+        service.Tick();
+        service.WaitForExchanges(4);
+
+        Assert.IsNull(peer.LastStep.Pursuit);
         service.Shutdown();
         WaitDisposed(peer);
     }
@@ -416,6 +550,7 @@ public sealed class GhostNearbyServiceTests
         vehicle.SetVelocityForTests(new Vector3(4.5f, 0, -1));
         vehicle.SetOwner(new Creature());
         vehicle.SetMap(map);
+        vehicle.EnsureDefaultWheelSetForWire();
         return vehicle;
     }
 
@@ -458,6 +593,7 @@ public sealed class GhostNearbyServiceTests
         public int Calls;
         public int Disposed;
         public SimPipeFrame LastStart;
+        public SimPipeFrame LastStep;
         public bool NanPose;
         public bool StaleTick;
         public bool DieOnStep;
@@ -497,6 +633,7 @@ public sealed class GhostNearbyServiceTests
 
             if (request.Type == SimPipeMessageType.Step)
             {
+                LastStep = request;
                 if (DieOnStep)
                     return null;
                 return new SimPipeFrame

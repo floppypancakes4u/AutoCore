@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Map;
@@ -65,13 +66,13 @@ internal sealed class GhostNearbyService
         }
 
         var source = ShadowRouteSelector.Select(caller.Map, caller.Layer, caller.Position);
-        if (source == null || !caller.Map.TryGetMapPath(source.CoidCurrentPath, out var path) || path.Points.Count < 2)
+        if (source == null || !ShadowRouteSelector.TryResolve(caller.Map, source, out var route))
             return "No eligible route is near you.";
 
         Vehicle ghost;
         try
         {
-            ghost = GhostVehicleSpawner.Spawn(source);
+            ghost = GhostVehicleSpawner.Spawn(source, route.ExtraPathId, route.Road);
         }
         catch (Exception ex)
         {
@@ -82,7 +83,7 @@ internal sealed class GhostNearbyService
         var sessionId = (uint)(Environment.TickCount & 0x7fffffff);
         if (sessionId == 0)
             sessionId = 1;
-        var start = BuildStart(caller, source, path, sessionId);
+        var start = BuildStart(caller, source, route, sessionId);
         int generation;
         BlockingCollection<SimPipeFrame> steps;
         lock (_gate)
@@ -138,6 +139,7 @@ internal sealed class GhostNearbyService
             }
 
             ghost = _ghost;
+            var pursuit = CapturePursuit(_source);
             snapshot = TakeSnapshot(out var accepted);
             if (!accepted)
             {
@@ -153,6 +155,7 @@ internal sealed class GhostNearbyService
                     Type = SimPipeMessageType.Step,
                     SessionId = _sessionId,
                     Tick = _nextTick,
+                    Pursuit = pursuit,
                 };
                 _outstandingTick = _nextTick;
                 _nextTick++;
@@ -235,6 +238,7 @@ internal sealed class GhostNearbyService
             NoteExchange();
             if (hello == null || hello.Type != SimPipeMessageType.Hello || hello.SessionId != sessionId)
             {
+                LogRejected("hello", hello, peer);
                 MarkFailed(generation, steps);
                 return;
             }
@@ -243,6 +247,7 @@ internal sealed class GhostNearbyService
             NoteExchange();
             if (ready == null || ready.Type != SimPipeMessageType.Ready || ready.SessionId != sessionId)
             {
+                LogRejected("ready", ready, peer);
                 MarkFailed(generation, steps);
                 return;
             }
@@ -405,6 +410,20 @@ internal sealed class GhostNearbyService
             return generation != _generation || _stopRequested || _failed;
     }
 
+    private static void LogRejected(string stage, SimPipeFrame reply, ISimWorkerPeer peer)
+    {
+        var stderr = peer is SimWorkerProcess worker ? worker.RecentErrors : string.Empty;
+        if (stderr.Length > 1500)
+            stderr = stderr.Substring(stderr.Length - 1500);
+        Logger.WriteLog(
+            LogType.Error,
+            "GhostNearby.Pipe worker rejected {0}: reply={1} error={2} stderr={3}",
+            stage,
+            reply == null ? "none" : reply.Type.ToString(),
+            reply?.ErrorMessage ?? string.Empty,
+            stderr.Replace('\r', ' ').Replace('\n', ' '));
+    }
+
     private void MarkFailed(int generation, BlockingCollection<SimPipeFrame> steps)
     {
         lock (_gate)
@@ -419,15 +438,8 @@ internal sealed class GhostNearbyService
 
     private void NoteExchange() => Interlocked.Increment(ref _exchanges);
 
-    private static SimPipeFrame BuildStart(Character caller, Vehicle source, MapPathTemplate path, uint sessionId)
+    private static SimPipeFrame BuildStart(Character caller, Vehicle source, RouteChoice route, uint sessionId)
     {
-        var points = new SimPipeRoutePoint[path.Points.Count];
-        for (var i = 0; i < points.Length; i++)
-        {
-            var point = path.Points[i];
-            points[i] = new SimPipeRoutePoint(point.Position, point.AcceptDistance, point.WaitTime, point.ReactionCoid);
-        }
-
         return new SimPipeFrame
         {
             Version = SimPipeCodec.Version,
@@ -449,8 +461,33 @@ internal sealed class GhostNearbyService
                 Velocity = source.Velocity,
                 Seed = Seed,
                 MapName = caller.Map.ContinentObject.MapFileName,
-                Points = points,
+                Points = route.Points,
+                ExtraPathId = route.ExtraPathId,
+                Road = route.Road,
+                WheelsetCbid = source.WheelSet?.CBID ?? 0,
+                Prefixes = source.HandlingPrefixes,
             },
         };
+    }
+
+    private static SimPipePursuit CapturePursuit(Vehicle source)
+    {
+        if (!IsChasing(source))
+            return null;
+        return new SimPipePursuit
+        {
+            HasTarget = true,
+            Position = source.Target.Position,
+        };
+    }
+
+    private static bool IsChasing(Vehicle source)
+    {
+        var target = source?.Target;
+        if (target == null || target.IsCorpse || source.NpcAi == null)
+            return false;
+        if (target.Map != source.Map || target.Layer != source.Layer)
+            return false;
+        return source.NpcAi.CombatState != HBAICombatState.IdlePatrol || source.NpcAi.PursuingThisTick;
     }
 }

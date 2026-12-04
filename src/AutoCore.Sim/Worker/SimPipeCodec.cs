@@ -43,6 +43,16 @@ internal sealed class SimPipeStart
     public uint Seed { get; set; }
     public string MapName { get; set; }
     public SimPipeRoutePoint[] Points { get; set; }
+    public int ExtraPathId { get; set; } = -1;
+    public bool Road { get; set; }
+    public int WheelsetCbid { get; set; }
+    public int[] Prefixes { get; set; }
+}
+
+internal sealed class SimPipePursuit
+{
+    public bool HasTarget { get; set; }
+    public Vector3 Position { get; set; }
 }
 
 internal sealed class SimPipeSnapshot
@@ -67,6 +77,7 @@ internal sealed class SimPipeFrame
     public uint Tick { get; set; }
     public SimPipeStart Start { get; set; }
     public SimPipeSnapshot Snapshot { get; set; }
+    public SimPipePursuit Pursuit { get; set; }
     public string ErrorMessage { get; set; }
 }
 
@@ -74,7 +85,9 @@ internal sealed class SimPipeFrame
 /// Version-1 little-endian frames. No process, socket, or native-pointer fields.
 /// Header: u16 version, u16 type, u32 session, u32 tick, u32 payloadLength.
 /// Start adds layer, reversing, template, chassis, driver, source, route, patrol distance,
-/// pose, velocity, seed, map name, and points (xyz, accept, waitMs, reactionCoid).
+/// pose, velocity, seed, map name, points (xyz, accept, waitMs, reactionCoid), then the
+/// current waypoint, road flag, wheelset, and handling prefixes.
+/// An empty Step clears pursuit. A 16-byte Step is hasTarget plus the target position.
 /// Snapshot is pose, linear velocity, angular velocity, throttle, steering, brake, reverse, waypoint, and AI state.
 /// </summary>
 internal static class SimPipeCodec
@@ -90,6 +103,8 @@ internal static class SimPipeCodec
     public const int MaxErrorLength = 512;
     public const int SnapshotSize = 76;
     public const int RoutePointSize = 28;
+    public const int MaxHandlingPrefixes = 8;
+    public const int PursuitSize = 16;
 
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -189,8 +204,11 @@ internal static class SimPipeCodec
         {
             case SimPipeMessageType.Hello:
             case SimPipeMessageType.Ready:
-            case SimPipeMessageType.Step:
             case SimPipeMessageType.Stop:
+                break;
+            case SimPipeMessageType.Step:
+                if (frame.Pursuit != null)
+                    WritePursuit(writer, frame.Pursuit);
                 break;
             case SimPipeMessageType.Start:
                 WriteStart(writer, frame.Start ?? throw new ArgumentException("Start payload is required.", nameof(frame)));
@@ -231,6 +249,35 @@ internal static class SimPipeCodec
             writer.Write(point.WaitMs);
             writer.Write(point.ReactionCoid);
         }
+
+        var prefixes = start.Prefixes ?? Array.Empty<int>();
+        if (prefixes.Length > MaxHandlingPrefixes)
+            throw new ArgumentException("Too many handling prefixes.");
+        if (start.WheelsetCbid < 0)
+            throw new ArgumentException("Wheelset id is negative.");
+        writer.Write(start.ExtraPathId);
+        writer.Write((byte)(start.Road ? 1 : 0));
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        writer.Write(start.WheelsetCbid);
+        writer.Write((ushort)prefixes.Length);
+        writer.Write((ushort)0);
+        foreach (var prefix in prefixes)
+        {
+            if (prefix <= 0 || prefix > ushort.MaxValue)
+                throw new ArgumentException("Handling prefix id is out of range.");
+            writer.Write(prefix);
+        }
+    }
+
+    private static void WritePursuit(BinaryWriter writer, SimPipePursuit pursuit)
+    {
+        writer.Write((byte)(pursuit.HasTarget ? 1 : 0));
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        WriteVector(writer, pursuit.Position);
     }
 
     private static void WriteSnapshot(BinaryWriter writer, SimPipeSnapshot snapshot)
@@ -294,12 +341,26 @@ internal static class SimPipeCodec
         {
             case SimPipeMessageType.Hello:
             case SimPipeMessageType.Ready:
-            case SimPipeMessageType.Step:
             case SimPipeMessageType.Stop:
                 fault = payload.Length == 0 ? SimPipeFault.None : SimPipeFault.Bounds;
                 if (fault != SimPipeFault.None)
                     frame = null;
                 return fault == SimPipeFault.None;
+            case SimPipeMessageType.Step:
+                if (payload.Length == 0)
+                {
+                    fault = SimPipeFault.None;
+                    return true;
+                }
+
+                if (!TryReadPursuit(ref cursor, out var pursuit, out fault))
+                {
+                    frame = null;
+                    return false;
+                }
+
+                frame.Pursuit = pursuit;
+                return true;
             case SimPipeMessageType.Start:
                 if (!TryReadStart(ref cursor, out var start, out fault))
                 {
@@ -388,12 +449,6 @@ internal static class SimPipeCodec
             return false;
         }
 
-        if (cursor.Remaining != needed)
-        {
-            fault = SimPipeFault.Bounds;
-            return false;
-        }
-
         var points = new SimPipeRoutePoint[pointCount];
         for (var i = 0; i < points.Length; i++)
         {
@@ -418,6 +473,45 @@ internal static class SimPipeCodec
             points[i] = new SimPipeRoutePoint(pointPosition, accept, waitMs, reaction);
         }
 
+        if (!cursor.I32(out var extraPathId) || !cursor.U8(out var road) || !cursor.U8(out var roadPad0)
+            || !cursor.U8(out var roadPad1) || !cursor.U8(out var roadPad2) || !cursor.I32(out var wheelset)
+            || !cursor.U16(out var prefixCount) || !cursor.U16(out var prefixPad))
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (road > 1 || roadPad0 != 0 || roadPad1 != 0 || roadPad2 != 0 || wheelset < 0
+            || prefixPad != 0 || prefixCount > MaxHandlingPrefixes)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        var prefixes = new int[prefixCount];
+        for (var i = 0; i < prefixes.Length; i++)
+        {
+            if (!cursor.I32(out var prefixId))
+            {
+                fault = SimPipeFault.Truncated;
+                return false;
+            }
+
+            if (prefixId <= 0 || prefixId > ushort.MaxValue)
+            {
+                fault = SimPipeFault.Bounds;
+                return false;
+            }
+
+            prefixes[i] = prefixId;
+        }
+
+        if (cursor.Remaining != 0)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
         start = new SimPipeStart
         {
             Layer = layer,
@@ -434,6 +528,47 @@ internal static class SimPipeCodec
             Seed = seed,
             MapName = mapName,
             Points = points,
+            ExtraPathId = extraPathId,
+            Road = road == 1,
+            WheelsetCbid = wheelset,
+            Prefixes = prefixes,
+        };
+        fault = SimPipeFault.None;
+        return true;
+    }
+
+    private static bool TryReadPursuit(ref Cursor cursor, out SimPipePursuit pursuit, out SimPipeFault fault)
+    {
+        pursuit = null;
+        if (cursor.Remaining != PursuitSize)
+        {
+            fault = cursor.Remaining < PursuitSize ? SimPipeFault.Truncated : SimPipeFault.Bounds;
+            return false;
+        }
+
+        if (!cursor.U8(out var hasTarget) || !cursor.U8(out var pad0) || !cursor.U8(out var pad1) || !cursor.U8(out var pad2)
+            || !cursor.Vector(out var position))
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (hasTarget > 1 || pad0 != 0 || pad1 != 0 || pad2 != 0)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        if (!Finite(position))
+        {
+            fault = SimPipeFault.NonFinite;
+            return false;
+        }
+
+        pursuit = new SimPipePursuit
+        {
+            HasTarget = hasTarget == 1,
+            Position = position,
         };
         fault = SimPipeFault.None;
         return true;

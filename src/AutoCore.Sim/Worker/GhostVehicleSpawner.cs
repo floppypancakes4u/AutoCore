@@ -16,7 +16,7 @@ internal static class GhostVehicleSpawner
 {
     public const string DisplayName = "GHOSTGHOST";
 
-    public static Vehicle Spawn(Vehicle source)
+    public static Vehicle Spawn(Vehicle source, int extraPathId, bool pathIsRoad)
     {
         if (source?.Map == null)
             throw new InvalidOperationException("The source vehicle is not on a map.");
@@ -37,10 +37,10 @@ internal static class GhostVehicleSpawner
         // so the body is drawn and pose updates keep streaming. NpcAi stays null, so NpcTicker
         // does not drive this vehicle; worker snapshots do.
         ghost.CoidCurrentPath = source.CoidCurrentPath;
-        ghost.ExtraPathId = source.ExtraPathId;
+        ghost.ExtraPathId = extraPathId;
         ghost.PatrolDistance = source.PatrolDistance;
         ghost.PathReversing = source.PathReversing;
-        ghost.PathIsRoad = source.PathIsRoad;
+        ghost.PathIsRoad = pathIsRoad;
         ghost.SetInvincible(true);
         EquipWheelSet(map, ghost, source);
         var driver = BuildDriver(map, ghost);

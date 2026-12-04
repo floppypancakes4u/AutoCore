@@ -50,6 +50,16 @@ public class Vehicle : SimpleObject
     public float PatrolDistance { get; set; }
     public bool PathReversing { get; set; }
     public bool PathIsRoad { get; set; }
+
+    /// <summary>
+    /// Handling prefix ids on this vehicle. The native worker applies them before physics.
+    /// Empty when the NPC has none. The field on <see cref="SimpleObject"/> stays protected.
+    /// </summary>
+    public int[] HandlingPrefixes
+    {
+        get => Prefixes ?? Array.Empty<int>();
+        set => Prefixes = value ?? Array.Empty<int>();
+    }
     public int TemplateId { get; set; } = -1;
     public long SpawnOwnerCoid { get; set; } = -1;
 

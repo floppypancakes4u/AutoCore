@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Text;
 
 namespace AutoCore.Sim.Worker;
 
@@ -13,17 +14,25 @@ internal sealed class SimWorkerProcess : ISimWorkerPeer
 {
     private readonly Process _process;
     private readonly NamedPipeServerStream _pipe;
+    private readonly StringBuilder _errors;
     private int _disposed;
 
-    private SimWorkerProcess(Process process, NamedPipeServerStream pipe)
+    internal string RecentErrors
+    {
+        get { lock (_errors) return _errors.ToString(); }
+    }
+
+    private SimWorkerProcess(Process process, NamedPipeServerStream pipe, StringBuilder errors)
     {
         _process = process;
         _pipe = pipe;
+        _errors = errors;
     }
 
     public static SimWorkerProcess Start(string executable, string gameData, CancellationToken cancellation)
     {
         var pipeName = "aa-ghost-" + Guid.NewGuid().ToString("N");
+        var errors = new StringBuilder();
         var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None);
         var process = new Process
         {
@@ -62,6 +71,7 @@ internal sealed class SimWorkerProcess : ISimWorkerPeer
 
         try
         {
+            process.ErrorDataReceived += (_, args) => AppendError(errors, args.Data);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             WaitUntilConnected(pipe, process, cancellation);
@@ -75,7 +85,7 @@ internal sealed class SimWorkerProcess : ISimWorkerPeer
             throw;
         }
 
-        return new SimWorkerProcess(process, pipe);
+        return new SimWorkerProcess(process, pipe, errors);
     }
 
     public static SimWorkerProcess Start(string executable, string gameData)
@@ -163,6 +173,18 @@ internal sealed class SimWorkerProcess : ISimWorkerPeer
             throw new IOException("The native vehicle worker exited before connecting.");
         if (connectError != null)
             throw new IOException("The native vehicle worker did not connect.", connectError);
+    }
+
+    private static void AppendError(StringBuilder errors, string line)
+    {
+        if (string.IsNullOrEmpty(line))
+            return;
+        lock (errors)
+        {
+            if (errors.Length > 4000)
+                errors.Remove(0, errors.Length - 2000);
+            errors.AppendLine(line);
+        }
     }
 
     private static void Reap(Process process)
