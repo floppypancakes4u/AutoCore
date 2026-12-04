@@ -73,6 +73,13 @@ public sealed class RaycastCar
     internal void SetVelocityForTests(Vector3 velocity) => Velocity = velocity;
 
     /// <summary>
+    /// Authored ramp boost. The reaction rewrote the body's linear velocity after this step's
+    /// integration; the next step has to start from that velocity or the following publish
+    /// puts the pre-boost cruise back.
+    /// </summary>
+    internal void ApplyExternalVelocity(Vector3 velocity) => Velocity = velocity;
+
+    /// <summary>
     /// Hard collision stop: restore a pre-step pose and drop planar momentum (small elastic
     /// remainder so the body visibly reacts). Used by the obstacle hard-block.
     /// </summary>

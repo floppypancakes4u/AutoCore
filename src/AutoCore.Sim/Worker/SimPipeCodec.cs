@@ -55,6 +55,15 @@ internal sealed class SimPipePursuit
     public Vector3 Position { get; set; }
 }
 
+/// <summary>One other rigid body in the ghost's physics step. A box stands in for that chassis.</summary>
+internal sealed class SimPipeContact
+{
+    public bool PlayerVehicle { get; set; }
+    public Vector3 Position { get; set; }
+    public Vector3 Velocity { get; set; }
+    public Vector3 HalfExtents { get; set; }
+}
+
 internal sealed class SimPipeSnapshot
 {
     public Vector3 Position { get; set; }
@@ -78,7 +87,18 @@ internal sealed class SimPipeFrame
     public SimPipeStart Start { get; set; }
     public SimPipeSnapshot Snapshot { get; set; }
     public SimPipePursuit Pursuit { get; set; }
+    public Vector3? BoostVelocity { get; set; }
+    public SimPipeContact[] Contacts { get; set; }
+
+    /// <summary>Poses the worker integrated for the contact bodies, in the same order they were sent.</summary>
+    public SimPipeContactResult[] ContactResults { get; set; }
     public string ErrorMessage { get; set; }
+}
+
+internal sealed class SimPipeContactResult
+{
+    public Vector3 Position { get; set; }
+    public Vector3 Velocity { get; set; }
 }
 
 /// <summary>
@@ -88,6 +108,8 @@ internal sealed class SimPipeFrame
 /// pose, velocity, seed, map name, points (xyz, accept, waitMs, reactionCoid), then the
 /// current waypoint, road flag, wheelset, and handling prefixes.
 /// An empty Step clears pursuit. A 16-byte Step is hasTarget plus the target position.
+/// A longer Step repeats that pursuit block, then a 16-byte boost (hasBoost plus linear velocity)
+/// and, when present, a contact count plus each other vehicle's pose, velocity, and half extents.
 /// Snapshot is pose, linear velocity, angular velocity, throttle, steering, brake, reverse, waypoint, and AI state.
 /// </summary>
 internal static class SimPipeCodec
@@ -105,6 +127,9 @@ internal static class SimPipeCodec
     public const int RoutePointSize = 28;
     public const int MaxHandlingPrefixes = 8;
     public const int PursuitSize = 16;
+    public const int BoostSize = 16;
+    public const int ContactSize = 40;
+    public const int MaxContacts = 8;
 
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -207,14 +232,14 @@ internal static class SimPipeCodec
             case SimPipeMessageType.Stop:
                 break;
             case SimPipeMessageType.Step:
-                if (frame.Pursuit != null)
-                    WritePursuit(writer, frame.Pursuit);
+                WriteStep(writer, frame);
                 break;
             case SimPipeMessageType.Start:
                 WriteStart(writer, frame.Start ?? throw new ArgumentException("Start payload is required.", nameof(frame)));
                 break;
             case SimPipeMessageType.Snapshot:
                 WriteSnapshot(writer, frame.Snapshot ?? throw new ArgumentException("Snapshot payload is required.", nameof(frame)));
+                WriteContactResults(writer, frame.ContactResults);
                 break;
             case SimPipeMessageType.Error:
                 WriteUtf8(writer, frame.ErrorMessage ?? string.Empty, MaxErrorLength);
@@ -271,6 +296,141 @@ internal static class SimPipeCodec
         }
     }
 
+    private static void WriteStep(BinaryWriter writer, SimPipeFrame frame)
+    {
+        var contacts = frame.Contacts ?? Array.Empty<SimPipeContact>();
+        var hasBoost = frame.BoostVelocity.HasValue;
+        if (frame.Pursuit == null && !hasBoost && contacts.Length == 0)
+            return;
+        if (contacts.Length > MaxContacts)
+            throw new ArgumentException("Too many contact bodies.");
+
+        WritePursuit(writer, frame.Pursuit ?? new SimPipePursuit());
+        if (!hasBoost && contacts.Length == 0)
+            return;
+
+        var boost = frame.BoostVelocity ?? default;
+        if (!Finite(boost))
+            throw new ArgumentException("Boost velocity is not finite.");
+        writer.Write((byte)(hasBoost ? 1 : 0));
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        WriteVector(writer, boost);
+        if (contacts.Length == 0)
+            return;
+
+        writer.Write((ushort)contacts.Length);
+        writer.Write((ushort)0);
+        foreach (var contact in contacts)
+        {
+            if (contact == null || !Finite(contact.Position) || !Finite(contact.Velocity) || !Finite(contact.HalfExtents))
+                throw new ArgumentException("Contact body is not finite.");
+            if (contact.HalfExtents.X <= 0f || contact.HalfExtents.Y <= 0f || contact.HalfExtents.Z <= 0f)
+                throw new ArgumentException("Contact half extents must be positive.");
+            writer.Write((byte)(contact.PlayerVehicle ? 2 : 1));
+            writer.Write((byte)0);
+            writer.Write((byte)0);
+            writer.Write((byte)0);
+            WriteVector(writer, contact.Position);
+            WriteVector(writer, contact.Velocity);
+            WriteVector(writer, contact.HalfExtents);
+        }
+    }
+
+    private static bool TryReadStep(ref Cursor cursor, SimPipeFrame frame, out SimPipeFault fault)
+    {
+        if (cursor.Remaining == 0)
+        {
+            fault = SimPipeFault.None;
+            return true;
+        }
+
+        if (!TryReadPursuit(ref cursor, out var pursuit, out fault))
+            return false;
+        frame.Pursuit = pursuit;
+        if (cursor.Remaining == 0)
+            return true;
+
+        if (cursor.Remaining < BoostSize)
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (!cursor.U8(out var hasBoost) || !cursor.U8(out var pad0) || !cursor.U8(out var pad1) || !cursor.U8(out var pad2)
+            || !cursor.Vector(out var boost))
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (hasBoost > 1 || pad0 != 0 || pad1 != 0 || pad2 != 0 || !Finite(boost))
+        {
+            fault = hasBoost > 1 || pad0 != 0 || pad1 != 0 || pad2 != 0 ? SimPipeFault.Bounds : SimPipeFault.NonFinite;
+            return false;
+        }
+
+        if (hasBoost == 1)
+            frame.BoostVelocity = boost;
+        if (cursor.Remaining == 0)
+            return true;
+
+        if (!cursor.U16(out var count) || !cursor.U16(out var countPad))
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (countPad != 0 || count > MaxContacts)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        var contacts = new SimPipeContact[count];
+        for (var i = 0; i < contacts.Length; i++)
+        {
+            if (!cursor.U8(out var kind) || !cursor.U8(out var c0) || !cursor.U8(out var c1) || !cursor.U8(out var c2)
+                || !cursor.Vector(out var position) || !cursor.Vector(out var velocity) || !cursor.Vector(out var half))
+            {
+                fault = SimPipeFault.Truncated;
+                return false;
+            }
+
+            if ((kind != 1 && kind != 2) || c0 != 0 || c1 != 0 || c2 != 0
+                || half.X <= 0f || half.Y <= 0f || half.Z <= 0f)
+            {
+                fault = SimPipeFault.Bounds;
+                return false;
+            }
+
+            if (!Finite(position) || !Finite(velocity) || !Finite(half))
+            {
+                fault = SimPipeFault.NonFinite;
+                return false;
+            }
+
+            contacts[i] = new SimPipeContact
+            {
+                PlayerVehicle = kind == 2,
+                Position = position,
+                Velocity = velocity,
+                HalfExtents = half,
+            };
+        }
+
+        if (cursor.Remaining != 0)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        frame.Contacts = contacts;
+        fault = SimPipeFault.None;
+        return true;
+    }
+
     private static void WritePursuit(BinaryWriter writer, SimPipePursuit pursuit)
     {
         writer.Write((byte)(pursuit.HasTarget ? 1 : 0));
@@ -295,6 +455,23 @@ internal static class SimPipeCodec
         writer.Write((byte)0);
         writer.Write(snapshot.Waypoint);
         writer.Write(snapshot.AiState);
+    }
+
+    private static void WriteContactResults(BinaryWriter writer, SimPipeContactResult[] results)
+    {
+        if (results == null || results.Length == 0)
+            return;
+        if (results.Length > MaxContacts)
+            throw new ArgumentException("Too many contact results.");
+        writer.Write((ushort)results.Length);
+        writer.Write((ushort)0);
+        foreach (var result in results)
+        {
+            if (result == null || !Finite(result.Position) || !Finite(result.Velocity))
+                throw new ArgumentException("Contact result is not finite.");
+            WriteVector(writer, result.Position);
+            WriteVector(writer, result.Velocity);
+        }
     }
 
     private static void WriteVector(BinaryWriter writer, Vector3 value)
@@ -347,19 +524,12 @@ internal static class SimPipeCodec
                     frame = null;
                 return fault == SimPipeFault.None;
             case SimPipeMessageType.Step:
-                if (payload.Length == 0)
-                {
-                    fault = SimPipeFault.None;
-                    return true;
-                }
-
-                if (!TryReadPursuit(ref cursor, out var pursuit, out fault))
+                if (!TryReadStep(ref cursor, frame, out fault))
                 {
                     frame = null;
                     return false;
                 }
 
-                frame.Pursuit = pursuit;
                 return true;
             case SimPipeMessageType.Start:
                 if (!TryReadStart(ref cursor, out var start, out fault))
@@ -370,12 +540,11 @@ internal static class SimPipeCodec
                 frame.Start = start;
                 return true;
             case SimPipeMessageType.Snapshot:
-                if (!TryReadSnapshot(ref cursor, out var snapshot, out fault))
+                if (!TryReadSnapshot(ref cursor, frame, out fault))
                 {
                     frame = null;
                     return false;
                 }
-                frame.Snapshot = snapshot;
                 return true;
             case SimPipeMessageType.Error:
                 if (!TryReadText(ref cursor, MaxErrorLength, out var message, out fault))
@@ -540,9 +709,9 @@ internal static class SimPipeCodec
     private static bool TryReadPursuit(ref Cursor cursor, out SimPipePursuit pursuit, out SimPipeFault fault)
     {
         pursuit = null;
-        if (cursor.Remaining != PursuitSize)
+        if (cursor.Remaining < PursuitSize)
         {
-            fault = cursor.Remaining < PursuitSize ? SimPipeFault.Truncated : SimPipeFault.Bounds;
+            fault = SimPipeFault.Truncated;
             return false;
         }
 
@@ -574,18 +743,11 @@ internal static class SimPipeCodec
         return true;
     }
 
-    private static bool TryReadSnapshot(ref Cursor cursor, out SimPipeSnapshot snapshot, out SimPipeFault fault)
+    private static bool TryReadSnapshot(ref Cursor cursor, SimPipeFrame frame, out SimPipeFault fault)
     {
-        snapshot = null;
         if (cursor.Remaining < SnapshotSize)
         {
             fault = SimPipeFault.Truncated;
-            return false;
-        }
-
-        if (cursor.Remaining != SnapshotSize)
-        {
-            fault = SimPipeFault.Bounds;
             return false;
         }
 
@@ -612,7 +774,7 @@ internal static class SimPipeCodec
             return false;
         }
 
-        snapshot = new SimPipeSnapshot
+        frame.Snapshot = new SimPipeSnapshot
         {
             Position = position,
             Orientation = orientation,
@@ -625,6 +787,53 @@ internal static class SimPipeCodec
             Waypoint = waypoint,
             AiState = aiState,
         };
+        if (cursor.Remaining == 0)
+        {
+            fault = SimPipeFault.None;
+            return true;
+        }
+
+        if (!cursor.U16(out var count) || !cursor.U16(out var countPad))
+        {
+            fault = SimPipeFault.Truncated;
+            return false;
+        }
+
+        if (countPad != 0 || count > MaxContacts)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        var results = new SimPipeContactResult[count];
+        for (var i = 0; i < results.Length; i++)
+        {
+            if (!cursor.Vector(out var contactPosition) || !cursor.Vector(out var contactVelocity))
+            {
+                fault = SimPipeFault.Truncated;
+                return false;
+            }
+
+            if (!Finite(contactPosition) || !Finite(contactVelocity))
+            {
+                fault = SimPipeFault.NonFinite;
+                return false;
+            }
+
+            results[i] = new SimPipeContactResult
+            {
+                Position = contactPosition,
+                Velocity = contactVelocity,
+            };
+        }
+
+        if (cursor.Remaining != 0)
+        {
+            fault = SimPipeFault.Bounds;
+            return false;
+        }
+
+        frame.ContactResults = results;
         fault = SimPipeFault.None;
         return true;
     }

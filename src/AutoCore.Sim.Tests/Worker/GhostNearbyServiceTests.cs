@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Linq;
 using AutoCore.Database.World.Models;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
 using AutoCore.Game.EntityTemplates;
+using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Npc;
 using AutoCore.Game.Packets.Sector;
@@ -279,6 +281,201 @@ public sealed class GhostNearbyServiceTests
         Assert.AreEqual(0.2f, service.ActiveGhost.AngularVelocity.Y);
         Assert.AreEqual(ghostPose, source.Position);
         AssertSame(before, source);
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Tick_RampBoost_NextPoseStaysAboveThePreBoostCruise()
+    {
+        TriggerManager.Instance.ClearAllForTests();
+        var (service, peer, caller, _, _) = Start(out _);
+        try
+        {
+            service.Toggle(caller);
+            service.WaitForExchanges(2);
+            service.Tick();
+            service.WaitForExchanges(3);
+            service.Tick();
+            service.WaitForExchanges(4);
+            var ghost = service.ActiveGhost;
+            var cruise = MathF.Sqrt((ghost.Velocity.X * ghost.Velocity.X) + (ghost.Velocity.Y * ghost.Velocity.Y) + (ghost.Velocity.Z * ghost.Velocity.Z));
+            const int varId = 87;
+            ghost.Map.MapData.Variables[varId] = Variable.CreateForTests(
+                varId, LogicVariableStore.TypeConstant, 35f, 35f, "l0_var_boost_scav-ramp");
+            var reaction = new Reaction(new ReactionTemplate
+            {
+                COID = 50920,
+                Name = "l0_boost_scav-ramp",
+                ReactionType = ReactionType.Boost,
+                ActOnActivator = true,
+                GenericVar1 = varId,
+                GenericVar3 = 0,
+            });
+            reaction.SetCoid(50920, false);
+            reaction.SetMap(ghost.Map);
+            var triggerTemplate = new TriggerTemplate
+            {
+                COID = 50921,
+                Name = "l0_coll_boost_dirtrack_scav-ramp01",
+                TargetType = TriggerTargetType.Vehicles,
+                Scale = 30f,
+                DoCollision = true,
+                ActivationCount = -1,
+            };
+            triggerTemplate.Reactions.Add(50920);
+            var trigger = new Trigger(triggerTemplate);
+            trigger.SetCoid(50921, false);
+            trigger.Position = ghost.Position;
+            trigger.Scale = 30f;
+            trigger.SetMap(ghost.Map);
+
+            service.Tick();
+            service.WaitForExchanges(5);
+            Assert.IsNotNull(peer.LastStep.BoostVelocity);
+            var sent = peer.LastStep.BoostVelocity.Value;
+            var sentSpeed = MathF.Sqrt((sent.X * sent.X) + (sent.Y * sent.Y) + (sent.Z * sent.Z));
+            Assert.AreEqual(35f, sentSpeed, 0.05f, "the step carries reaction 24's replace magnitude, not a hardcoded boost");
+            var snapshot = peer.LastSnapshotVelocity;
+            var snapshotSpeed = MathF.Sqrt(
+                (snapshot.X * snapshot.X) + (snapshot.Y * snapshot.Y) + (snapshot.Z * snapshot.Z));
+            Assert.AreEqual(35f, snapshotSpeed, 0.05f, "the step reply snapshot is the reaction velocity");
+
+            service.Tick();
+            var pose = service.ActiveGhost.Velocity;
+            var poseSpeed = MathF.Sqrt((pose.X * pose.X) + (pose.Y * pose.Y) + (pose.Z * pose.Z));
+            Assert.AreEqual(35f, poseSpeed, 0.05f, "the next sent pose keeps the reaction velocity");
+            Assert.IsTrue(poseSpeed > cruise + 0.05f);
+            Console.WriteLine(
+                $"reaction=24 magnitude=35 mode=replace cruise={cruise:F3} sent={sent.X:F3},{sent.Y:F3},{sent.Z:F3} snapshot={snapshot.X:F3},{snapshot.Y:F3},{snapshot.Z:F3} pose={pose.X:F3},{pose.Y:F3},{pose.Z:F3}");
+            service.Shutdown();
+            WaitDisposed(peer);
+        }
+        finally
+        {
+            TriggerManager.Instance.ClearAllForTests();
+        }
+    }
+
+    [TestMethod]
+    public void Tick_StepCarriesOtherVehicleAndPlayerVehicle()
+    {
+        var (service, peer, caller, source, _) = Start(out _);
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+        var ghost = service.ActiveGhost;
+
+        var other = new Vehicle();
+        other.SetCoid(8801, false);
+        other.Position = new Vector3(ghost.Position.X + 6f, ghost.Position.Y, ghost.Position.Z);
+        other.Layer = ghost.Layer;
+        other.SetVelocityForTests(new Vector3(4f, 0f, 0f));
+        other.SetMap(ghost.Map);
+
+        var player = new Vehicle();
+        player.SetCoid(8802, false);
+        player.Position = new Vector3(ghost.Position.X, ghost.Position.Y, ghost.Position.Z + 8f);
+        player.Layer = ghost.Layer;
+        var character = new Character();
+        character.SetCoid(8803, true);
+        character.SetOwningConnection(new TNLConnection());
+        character.SetCurrentVehicleForTests(player);
+        player.SetMap(ghost.Map);
+
+        service.Tick();
+        service.WaitForExchanges(3);
+
+        Assert.IsNotNull(peer.LastStep.Contacts);
+        Assert.IsTrue(peer.LastStep.Contacts.Any(contact =>
+            !contact.PlayerVehicle && MathF.Abs(contact.Position.X - (ghost.Position.X + 6f)) < 0.05f));
+        Assert.IsTrue(peer.LastStep.Contacts.Any(contact => contact.PlayerVehicle));
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Tick_StepOmitsTheVehicleTheGhostIsSpawnedInside()
+    {
+        var (service, peer, caller, source, _) = Start(out _);
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+        var ghost = service.ActiveGhost;
+
+        var buried = new Vehicle();
+        buried.SetCoid(8821, false);
+        buried.Position = ghost.Position;
+        buried.Layer = ghost.Layer;
+        buried.SetMap(ghost.Map);
+
+        var clear = new Vehicle();
+        clear.SetCoid(8822, false);
+        clear.Position = new Vector3(ghost.Position.X + 20f, ghost.Position.Y, ghost.Position.Z);
+        clear.Layer = ghost.Layer;
+        clear.SetMap(ghost.Map);
+
+        // Just outside the ghost box. This used to be sent, and the box then shoved the clone back.
+        source.Position = new Vector3(ghost.Position.X + 3f, ghost.Position.Y, ghost.Position.Z);
+        var alongside = new Vehicle();
+        alongside.SetCoid(8823, false);
+        alongside.Position = new Vector3(ghost.Position.X, ghost.Position.Y, ghost.Position.Z + 5f);
+        alongside.Layer = ghost.Layer;
+        alongside.SetMap(ghost.Map);
+
+        service.Tick();
+        service.WaitForExchanges(3);
+
+        Assert.IsNotNull(peer.LastStep.Contacts);
+        Assert.IsFalse(peer.LastStep.Contacts.Any(contact =>
+            contact.Position.X == ghost.Position.X && contact.Position.Z == ghost.Position.Z));
+        Assert.IsFalse(peer.LastStep.Contacts.Any(contact =>
+            MathF.Abs(contact.Position.X - source.Position.X) < 0.05f
+            && MathF.Abs(contact.Position.Z - source.Position.Z) < 0.05f));
+        Assert.IsTrue(peer.LastStep.Contacts.Any(contact =>
+            MathF.Abs(contact.Position.Z - (ghost.Position.Z + 5f)) < 0.05f));
+        Assert.IsTrue(peer.LastStep.Contacts.Any(contact =>
+            MathF.Abs(contact.Position.X - (ghost.Position.X + 20f)) < 0.05f));
+        service.Shutdown();
+        WaitDisposed(peer);
+    }
+
+    [TestMethod]
+    public void Tick_ContactResultsMoveTheOtherVehicleAndThePlayerVehicle()
+    {
+        var (service, peer, caller, _, _) = Start(out _);
+        peer.ReturnContactResults = true;
+        service.Toggle(caller);
+        service.WaitForExchanges(2);
+        var ghost = service.ActiveGhost;
+
+        var other = new Vehicle();
+        other.SetCoid(8811, false);
+        other.Position = new Vector3(ghost.Position.X + 6f, ghost.Position.Y, ghost.Position.Z);
+        other.Layer = ghost.Layer;
+        other.SetVelocityForTests(new Vector3(4f, 0f, 0f));
+        other.SetMap(ghost.Map);
+
+        var player = new Vehicle();
+        player.SetCoid(8812, false);
+        player.Position = new Vector3(ghost.Position.X, ghost.Position.Y, ghost.Position.Z + 8f);
+        player.Layer = ghost.Layer;
+        var character = new Character();
+        character.SetCoid(8813, true);
+        character.SetOwningConnection(new TNLConnection());
+        character.SetCurrentVehicleForTests(player);
+        player.SetMap(ghost.Map);
+
+        service.Tick();
+        service.WaitForExchanges(3);
+        var otherX = other.Position.X;
+        var playerX = player.Position.X;
+        service.Tick();
+
+        Assert.AreEqual(otherX + 1f, other.Position.X, 0.05f);
+        Assert.AreEqual(7f, other.Velocity.X, 0.05f);
+        Assert.AreEqual(playerX + 1f, player.Position.X, 0.05f);
+        Assert.AreEqual(3f, player.Velocity.X, 0.05f);
+        Console.WriteLine(
+            $"hit session otherMoved=1 playerMoved=1 otherX={other.Position.X:F3} playerVx={other.Velocity.X:F3} playerVx={player.Velocity.X:F3}");
         service.Shutdown();
         WaitDisposed(peer);
     }
@@ -599,6 +796,8 @@ public sealed class GhostNearbyServiceTests
         public bool DieOnStep;
         public bool QuarterTurn;
         public bool Handbrake;
+        public bool ReturnContactResults;
+        public Vector3 LastSnapshotVelocity;
 
         public void Hold() => _gate.Reset();
         public void Release() => _gate.Set();
@@ -636,19 +835,37 @@ public sealed class GhostNearbyServiceTests
                 LastStep = request;
                 if (DieOnStep)
                     return null;
+                var snapshotVelocity = request.BoostVelocity ?? new Vector3(1, 0, 0);
+                LastSnapshotVelocity = snapshotVelocity;
+                SimPipeContactResult[] contactResults = null;
+                if (ReturnContactResults && request.Contacts != null && request.Contacts.Length > 0)
+                {
+                    contactResults = new SimPipeContactResult[request.Contacts.Length];
+                    for (var i = 0; i < request.Contacts.Length; i++)
+                    {
+                        var contact = request.Contacts[i];
+                        contactResults[i] = new SimPipeContactResult
+                        {
+                            Position = new Vector3(contact.Position.X + 1f, contact.Position.Y, contact.Position.Z),
+                            Velocity = new Vector3(contact.Velocity.X + 3f, contact.Velocity.Y, contact.Velocity.Z),
+                        };
+                    }
+                }
+
                 return new SimPipeFrame
                 {
                     Version = SimPipeCodec.Version,
                     Type = SimPipeMessageType.Snapshot,
                     SessionId = request.SessionId,
                     Tick = StaleTick ? request.Tick + 9 : request.Tick,
+                    ContactResults = contactResults,
                     Snapshot = new SimPipeSnapshot
                     {
                         Position = new Vector3(NanPose ? float.NaN : 50f, 10f, 20f),
                         Orientation = QuarterTurn
                             ? new Quaternion(0f, 0.70710678f, 0f, 0.70710678f)
                             : new Quaternion(0, 0, 0, 1),
-                        Velocity = new Vector3(1, 0, 0),
+                        Velocity = snapshotVelocity,
                         AngularVelocity = new Vector3(0.1f, 0.2f, 0.3f),
                         Throttle = 0.4f,
                         Steering = 0.2f,

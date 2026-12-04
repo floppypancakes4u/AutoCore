@@ -4,6 +4,7 @@ using AutoCore.Game.CloneBases;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Diagnostics;
 using AutoCore.Game.Entities;
+using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Structures;
 using AutoCore.Game.TNL.Ghost;
@@ -199,6 +200,9 @@ public static class NpcTicker
 
             if (result.FireReactionCoid > 0)
                 map.TriggerReactions(entity, new List<long> { result.FireReactionCoid });
+
+            if (entity is Vehicle moved)
+                TriggerManager.Instance.CheckTriggersFor(moved);
         }
     }
 

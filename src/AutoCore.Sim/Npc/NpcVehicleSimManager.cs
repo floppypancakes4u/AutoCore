@@ -3,6 +3,7 @@ using AutoCore.Game.CloneBases;
 using AutoCore.Game.Diagnostics;
 using AutoCore.Game.Entities;
 using AutoCore.Game.EntityTemplates;
+using AutoCore.Game.Managers;
 using AutoCore.Game.Npc;
 using AutoCore.Sim.Ai;
 using AutoCore.Utils;
@@ -223,17 +224,45 @@ public sealed class NpcVehicleSimManager
         // (see CloneManager.PublishClone).
         var prePublishPosition = vehicle.Position;
         var inputs = brain.LastInputs;
+        var drivenVelocity = car.Velocity;
+        PublishMove(vehicle, publishPosition, car, inputs, drivenVelocity, dt);
+
+        AutoCore.Game.Combat.VehicleMapPropRam.Process(vehicle, prePublishPosition, dt);
+        TriggerManager.Instance.CheckTriggersFor(vehicle);
+
+        // Case 24 writes Vehicle.Velocity only. A replace can speed the body up or slow it
+        // down. The next Think integrates the car, and the next Publish would otherwise stamp
+        // the pre-reaction velocity back over either change.
+        if (MathF.Abs(Speed(vehicle.Velocity) - Speed(drivenVelocity)) > 0.05f)
+        {
+            car.ApplyExternalVelocity(vehicle.Velocity);
+            PublishMove(vehicle, publishPosition, car, inputs, vehicle.Velocity, dt);
+        }
+    }
+
+    private static void PublishMove(
+        Vehicle vehicle,
+        AutoCore.Game.Structures.Vector3 position,
+        Physics.RaycastCar car,
+        Physics.DriveInputs inputs,
+        AutoCore.Game.Structures.Vector3 velocity,
+        float dt)
+    {
         vehicle.ApplyServerMove(
-            publishPosition,
+            position,
             car.Rotation,
-            car.Velocity,
+            velocity,
             dt,
             driveThrottle: -inputs.Throttle,
             driveSteering: -inputs.Steering,
             sharpTurn: inputs.Handbrake ? (byte)1 : (byte)0,
             angularVelocity: new AutoCore.Game.Structures.Vector3(0f, car.YawRate, 0f));
+    }
 
-        AutoCore.Game.Combat.VehicleMapPropRam.Process(vehicle, prePublishPosition, dt);
+    private static float Speed(AutoCore.Game.Structures.Vector3 velocity)
+    {
+        return MathF.Sqrt(
+            (velocity.X * velocity.X) + (velocity.Y * velocity.Y) + (velocity.Z * velocity.Z));
     }
 
     /// <summary>

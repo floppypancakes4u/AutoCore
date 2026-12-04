@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Linq;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
 using AutoCore.Game.EntityTemplates;
+using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Structures;
 using AutoCore.Game.TNL;
+using AutoCore.Game.TNL.Ghost;
 using AutoCore.Sim.Npc;
 using AutoCore.Utils;
 using AutoCore.Utils.Reliability;
@@ -39,6 +42,8 @@ internal sealed class GhostNearbyService
     private int _exchanges;
     private int _taskFinished;
     private CancellationTokenSource _connectCancel;
+    private Vector3? _pendingBoost;
+    private Vehicle[] _contactBodies;
 
     internal Vehicle ActiveGhost
     {
@@ -112,6 +117,8 @@ internal sealed class GhostNearbyService
             _replyReady = false;
             _taskFinished = 0;
             _exchanges = 0;
+            _pendingBoost = null;
+            _contactBodies = null;
             _generation++;
             _steps = new BlockingCollection<SimPipeFrame>(1);
             generation = _generation;
@@ -125,9 +132,10 @@ internal sealed class GhostNearbyService
     public void Tick()
     {
         Vehicle ghost;
+        Vehicle source;
         SimPipeSnapshot snapshot = null;
-        SimPipeFrame step = null;
-        BlockingCollection<SimPipeFrame> steps = null;
+        SimPipePursuit pursuit = null;
+        var queue = false;
         lock (_gate)
         {
             if (_caller == null)
@@ -139,50 +147,82 @@ internal sealed class GhostNearbyService
             }
 
             ghost = _ghost;
-            var pursuit = CapturePursuit(_source);
-            snapshot = TakeSnapshot(out var accepted);
+            source = _source;
+            pursuit = CapturePursuit(source);
+            snapshot = TakeSnapshot(out var accepted, out var contactResults);
+            if (contactResults != null)
+                ApplyContactResults(_contactBodies, contactResults);
             if (!accepted)
             {
                 RequestStopLocked();
                 return;
             }
 
-            if (_ready && !_stepInFlight && _steps != null && _steps.Count == 0)
-            {
-                step = new SimPipeFrame
-                {
-                    Version = SimPipeCodec.Version,
-                    Type = SimPipeMessageType.Step,
-                    SessionId = _sessionId,
-                    Tick = _nextTick,
-                    Pursuit = pursuit,
-                };
-                _outstandingTick = _nextTick;
-                _nextTick++;
-                _stepInFlight = true;
-                steps = _steps;
-            }
+            queue = _ready && !_stepInFlight && _steps != null && _steps.Count == 0;
         }
 
-        if (step != null)
-            steps.TryAdd(step);
-        if (snapshot == null || ghost == null || ghost.Map == null)
+        if (snapshot != null && ghost != null && ghost.Map != null)
+        {
+            if (_pendingBoost is Vector3 pending && Speed(snapshot.Velocity) + 0.05f < Speed(pending))
+                snapshot.Velocity = pending;
+            else if (_pendingBoost is Vector3 confirmed && Speed(snapshot.Velocity) + 0.05f >= Speed(confirmed))
+                _pendingBoost = null;
+
+            // Worker brake is the native handbrake (speed and a large heading error). The client
+            // applies that bit between pose packs. Leaving it clear makes the corner arrive as a snap.
+            var sharpTurn = (byte)(snapshot.Brake >= 0.5f ? 1 : 0);
+            // Same fields GhostVehicle::packUpdate writes. The client PredictFuture integrates this
+            // linear and angular velocity between packs. Zeroing either one holds the body, then the
+            // next absolute pose pops it forward.
+            ghost.ApplyServerMove(
+                snapshot.Position,
+                snapshot.Orientation,
+                snapshot.Velocity,
+                0.05f,
+                snapshot.Throttle,
+                snapshot.Steering,
+                sharpTurn,
+                snapshot.AngularVelocity);
+        }
+
+        if (ghost?.Map != null)
+        {
+            var before = Speed(ghost.Velocity);
+            TriggerManager.Instance.CheckTriggersFor(ghost);
+            var after = ghost.Velocity;
+            if (Speed(after) > before + 0.05f)
+                _pendingBoost = after;
+        }
+
+        if (!queue)
             return;
-        // Worker brake is the native handbrake (speed and a large heading error). The client
-        // applies that bit between pose packs. Leaving it clear makes the corner arrive as a snap.
-        var sharpTurn = (byte)(snapshot.Brake >= 0.5f ? 1 : 0);
-        // Same fields GhostVehicle::packUpdate writes. The client PredictFuture integrates this
-        // linear and angular velocity between packs. Zeroing either one holds the body, then the
-        // next absolute pose pops it forward.
-        ghost.ApplyServerMove(
-            snapshot.Position,
-            snapshot.Orientation,
-            snapshot.Velocity,
-            0.05f,
-            snapshot.Throttle,
-            snapshot.Steering,
-            sharpTurn,
-            snapshot.AngularVelocity);
+
+        SimPipeFrame step;
+        BlockingCollection<SimPipeFrame> steps;
+        lock (_gate)
+        {
+            if (_caller == null || _stopRequested || _failed || SourceLost() || CallerLost())
+                return;
+            if (!_ready || _stepInFlight || _steps == null || _steps.Count != 0)
+                return;
+            step = new SimPipeFrame
+            {
+                Version = SimPipeCodec.Version,
+                Type = SimPipeMessageType.Step,
+                SessionId = _sessionId,
+                Tick = _nextTick,
+                Pursuit = pursuit,
+                BoostVelocity = _pendingBoost,
+                Contacts = CaptureContacts(ghost, source, out var bodies),
+            };
+            _contactBodies = bodies;
+            _outstandingTick = _nextTick;
+            _nextTick++;
+            _stepInFlight = true;
+            steps = _steps;
+        }
+
+        steps.TryAdd(step);
     }
 
     public void Shutdown()
@@ -340,9 +380,10 @@ internal sealed class GhostNearbyService
         }
     }
 
-    private SimPipeSnapshot TakeSnapshot(out bool accepted)
+    private SimPipeSnapshot TakeSnapshot(out bool accepted, out SimPipeContactResult[] contactResults)
     {
         accepted = true;
+        contactResults = null;
         if (!_replyReady)
             return null;
         _replyReady = false;
@@ -351,16 +392,47 @@ internal sealed class GhostNearbyService
         if (reply == null)
         {
             accepted = false;
+            Logger.WriteLog(LogType.Error, "GhostNearby.Pipe snapshot rejected: reply=none");
             return null;
         }
         var bytes = SimPipeCodec.Encode(reply);
         if (!SimPipeCodec.TryAcceptReply(bytes, _sessionId, _outstandingTick, SimPipeMessageType.Snapshot, out var frame, out _))
         {
             accepted = false;
+            Logger.WriteLog(
+                LogType.Error,
+                "GhostNearby.Pipe snapshot rejected: reply={0} error={1}",
+                reply.Type,
+                reply.ErrorMessage ?? string.Empty);
             return null;
         }
 
+        contactResults = frame.ContactResults;
         return frame.Snapshot;
+    }
+
+    private static void ApplyContactResults(Vehicle[] bodies, SimPipeContactResult[] results)
+    {
+        if (bodies == null || results == null || bodies.Length != results.Length)
+            return;
+        for (var i = 0; i < bodies.Length; i++)
+        {
+            var vehicle = bodies[i];
+            var result = results[i];
+            if (vehicle?.Map == null || result == null)
+                continue;
+            var velocityDelta = Speed(new Vector3(
+                result.Velocity.X - vehicle.Velocity.X,
+                result.Velocity.Y - vehicle.Velocity.Y,
+                result.Velocity.Z - vehicle.Velocity.Z));
+            var dx = result.Position.X - vehicle.Position.X;
+            var dz = result.Position.Z - vehicle.Position.Z;
+            if (velocityDelta < 0.05f && (dx * dx) + (dz * dz) < 0.0025f)
+                continue;
+            vehicle.Position = result.Position;
+            vehicle.SetLinearVelocity(result.Velocity);
+            vehicle.Ghost?.SetMaskBits(GhostObject.PositionMask);
+        }
     }
 
     private bool SourceLost()
@@ -468,6 +540,60 @@ internal sealed class GhostNearbyService
                 Prefixes = source.HandlingPrefixes,
             },
         };
+    }
+
+    private static float Speed(Vector3 velocity)
+        => MathF.Sqrt((velocity.X * velocity.X) + (velocity.Y * velocity.Y) + (velocity.Z * velocity.Z));
+
+    private static SimPipeContact[] CaptureContacts(Vehicle ghost, Vehicle source, out Vehicle[] bodies)
+    {
+        bodies = null;
+        var map = ghost?.Map;
+        if (map == null)
+            return null;
+
+        var found = new List<(float Distance, Vehicle Vehicle, SimPipeContact Contact)>();
+        foreach (var obj in map.Objects.Values)
+        {
+            if (obj is not Vehicle other || ReferenceEquals(other, ghost) || other.IsCorpse || other.Layer != ghost.Layer)
+                continue;
+            // The ghost is spawned on this vehicle and follows its route. A contact box on it
+            // is recreated inside the clone every step, so Havok shoves the clone back and the
+            // next pose snaps it home.
+            if (ReferenceEquals(other, source))
+                continue;
+            var dx = other.Position.X - ghost.Position.X;
+            var dy = other.Position.Y - ghost.Position.Y;
+            var dz = other.Position.Z - ghost.Position.Z;
+            var distance = (dx * dx) + (dy * dy) + (dz * dz);
+            if (distance > 40f * 40f)
+                continue;
+            // A dynamic box whose center is inside the ghost fails the first Havok step.
+            // A vehicle the ghost is only touching stays in the step.
+            if (CenterInsideGhost(ghost.Position, other.Position))
+                continue;
+            var player = other.Owner?.GetAsCharacter()?.OwningConnection != null;
+            found.Add((distance, other, new SimPipeContact
+            {
+                PlayerVehicle = player,
+                Position = other.Position,
+                Velocity = other.Velocity,
+                HalfExtents = new Vector3(2.2f, 0.9f, 3.6f),
+            }));
+        }
+
+        if (found.Count == 0)
+            return null;
+        var nearest = found.OrderBy(item => item.Distance).Take(SimPipeCodec.MaxContacts).ToArray();
+        bodies = nearest.Select(item => item.Vehicle).ToArray();
+        return nearest.Select(item => item.Contact).ToArray();
+    }
+
+    private static bool CenterInsideGhost(Vector3 ghost, Vector3 other)
+    {
+        return MathF.Abs(other.X - ghost.X) < 2.2f
+            && MathF.Abs(other.Y - ghost.Y) < 0.9f
+            && MathF.Abs(other.Z - ghost.Z) < 3.6f;
     }
 
     private static SimPipePursuit CapturePursuit(Vehicle source)

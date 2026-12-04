@@ -2128,6 +2128,17 @@ public class Vehicle : SimpleObject
     /// <summary>Test hook: stamps linear velocity without going through ApplyServerMove.</summary>
     internal void SetVelocityForTests(Vector3 velocity) => Velocity = velocity;
 
+    /// <summary>Retail boost writes the rigid-body linear velocity and the pose the client packs.</summary>
+    public void SetLinearVelocity(Vector3 velocity)
+    {
+        Velocity = velocity;
+        if (PhysicsInstance == null)
+            return;
+        PhysicsInstance.Body.LinVelX = velocity.X;
+        PhysicsInstance.Body.LinVelY = velocity.Y;
+        PhysicsInstance.Body.LinVelZ = velocity.Z;
+    }
+
     [ExcludeFromCodeCoverage]
     public void HandleMovement(VehicleMovedPacket packet)
     {

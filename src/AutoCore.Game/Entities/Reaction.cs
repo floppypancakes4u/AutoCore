@@ -266,7 +266,10 @@ public class Reaction : ClonedObjectBase
                 return true;
 
             case ReactionType.Boost:
-                // Client applies boost presentation/effect from the reaction COID via 0x206C.
+                // Retail case 24 rewrites linear velocity. A player connection already applies that
+                // once from GroupReactionCall, so the server write is only for bodies the client
+                // does not drive.
+                ApplyBoost(activator);
                 return true;
 
             case ReactionType.OpenStore:
@@ -816,6 +819,83 @@ public class Reaction : ClonedObjectBase
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Retail <c>CVOGReaction</c> case 24. Magnitude is map variable <c>GenericVar1</c>.
+    /// <c>GenericVar3 == -1</c> adds that magnitude along the current velocity. Any other value
+    /// replaces the velocity with the travel direction times the magnitude. Speed below 0.001
+    /// is not boosted, and that body ends the target loop.
+    /// </summary>
+    private void ApplyBoost(ClonedObjectBase activator)
+    {
+        var map = activator?.Map;
+        if (map == null)
+            return;
+
+        var targets = new List<Vehicle>();
+        ForEachSetPathTarget(activator, map, target =>
+        {
+            if (target is Vehicle vehicle)
+                targets.Add(vehicle);
+        });
+
+        foreach (var vehicle in targets)
+        {
+            if (ClientOwnsBoost(vehicle))
+                continue;
+            if (!TryFetchBoostMagnitude(activator, map, out var magnitude))
+                continue;
+            if (!TryApplyBoostVelocity(vehicle, magnitude, Template.GenericVar3))
+                break;
+        }
+    }
+
+    /// <summary>The owning client applies case 24 from the reaction packet. A second server write stacks.</summary>
+    internal static bool ClientOwnsBoost(Vehicle vehicle)
+    {
+        var character = vehicle?.Owner?.GetAsCharacter() ?? vehicle?.GetSuperCharacter(false);
+        return character?.OwningConnection != null;
+    }
+
+    internal static bool TryApplyBoostVelocity(Vehicle vehicle, float magnitude, int mode)
+    {
+        if (vehicle == null || !float.IsFinite(magnitude))
+            return true;
+
+        var velocity = vehicle.Velocity;
+        var speed = MathF.Sqrt((velocity.X * velocity.X) + (velocity.Y * velocity.Y) + (velocity.Z * velocity.Z));
+        if (speed < 0.001f)
+            return false;
+
+        var scale = magnitude / speed;
+        var along = new Vector3(velocity.X * scale, velocity.Y * scale, velocity.Z * scale);
+        var next = mode == -1
+            ? new Vector3(velocity.X + along.X, velocity.Y + along.Y, velocity.Z + along.Z)
+            : along;
+        vehicle.SetLinearVelocity(next);
+        return true;
+    }
+
+    private bool TryFetchBoostMagnitude(ClonedObjectBase activator, SectorMap map, out float magnitude)
+    {
+        magnitude = 0f;
+        var id = Template.GenericVar1;
+        if (map?.MapData == null || !map.MapData.Variables.ContainsKey(id))
+            return false;
+
+        var character = GetCharacterFromActivator(activator);
+        if (character != null)
+        {
+            magnitude = character.EnsureLogicVariables().Get(id);
+            return true;
+        }
+
+        var variable = map.MapData.Variables[id];
+        if (variable.Type != LogicVariableStore.TypeConstant)
+            return false;
+        magnitude = variable.InitialValue;
+        return float.IsFinite(magnitude);
     }
 
     private Character GetCharacterFromActivator(ClonedObjectBase activator)

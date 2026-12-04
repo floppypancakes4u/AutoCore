@@ -1,12 +1,15 @@
 using System.Linq;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Diagnostics;
+using AutoCore.Game.CloneBases;
 using AutoCore.Game.Entities;
 using AutoCore.Game.EntityTemplates;
+using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Npc;
 using AutoCore.Game.Structures;
 using AutoCore.Game.Tests.Inventory.Fakes;
+using AutoCore.Game.TNL;
 using AutoCore.Sim.Npc;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -289,4 +292,225 @@ public class NpcVehicleSimManagerTests
         manager.TryAdopt(vehicle);
         Assert.IsNotNull(manager.BrainForTests(vehicle).DebugLog);
     }
+
+    [TestMethod]
+    public void Tick_BoostRamp_ReplacesDrivingVelocityAndTheNextPublishKeepsIt()
+    {
+        TriggerManager.Instance.ClearAllForTests();
+        try
+        {
+            var map = CreateFieldMap(8511);
+            SeedPath(map, PathCoid, waitTimeMs: 0,
+                new Vector3(100f, 0f, 100f), new Vector3(400f, 0f, 100f));
+            var vehicle = PlacePathNpcVehicle(map, new Vector3(100f, 0f, 100f), PathCoid);
+            // The shared test chassis leaves mass at 0, and the sim then uses 1 kg. Aero drag
+            // at that mass erases a 35 m/s boost in one step. Live chassis are ~10^3 kg.
+            ((CloneBaseVehicle)vehicle.CloneBaseObject).SimpleObjectSpecific.Mass = 1200f;
+            var manager = new NpcVehicleSimManager();
+            NpcVehicleSimControl.TrySimDrive = manager.TryAdopt;
+
+            long now = 0;
+            var cruise = 0f;
+            for (var i = 0; i < 400 && cruise < 2f; i++)
+            {
+                now += 50;
+                NpcTicker.Tick(map, now, 0.05f);
+                manager.Tick(now, 0.05f);
+                cruise = SpeedOf(vehicle.Velocity);
+            }
+
+            Assert.AreEqual(1, manager.ActiveVehicleCount, "NpcTicker must hand the vehicle to the sim mover");
+
+            Assert.IsTrue(cruise > 2f, $"the sim NPC must be driving before the ramp (speed={cruise:F2})");
+
+            const int varId = 87;
+            const float magnitude = 35f;
+            map.MapData.Variables[varId] = Variable.CreateForTests(
+                varId, LogicVariableStore.TypeConstant, magnitude, magnitude, "l0_var_boost_scav-ramp");
+            var reaction = new Reaction(new ReactionTemplate
+            {
+                COID = 85110,
+                Name = "l0_boost_scav-ramp",
+                ReactionType = ReactionType.Boost,
+                ActOnActivator = true,
+                GenericVar1 = varId,
+                GenericVar3 = 0,
+            });
+            reaction.SetCoid(85110, false);
+            reaction.SetMap(map);
+            var triggerTemplate = new TriggerTemplate
+            {
+                COID = 85111,
+                Name = "l0_coll_boost_dirtrack_scav-ramp01",
+                TargetType = TriggerTargetType.Vehicles,
+                Scale = 80f,
+                DoCollision = true,
+                ActivationCount = -1,
+            };
+            triggerTemplate.Reactions.Add(85110);
+            var trigger = new Trigger(triggerTemplate);
+            trigger.SetCoid(85111, false);
+            trigger.Position = vehicle.Position;
+            trigger.Scale = 80f;
+            trigger.SetMap(map);
+
+            var playerVehicle = new Vehicle();
+            playerVehicle.SetCoid(85112, false);
+            playerVehicle.Position = new Vector3(vehicle.Position.X, vehicle.Position.Y, vehicle.Position.Z + 20f);
+            playerVehicle.SetVelocityForTests(new Vector3(10f, 0f, 0f));
+            playerVehicle.SetMap(map);
+            var player = new Character();
+            player.SetCoid(85113, true);
+            player.SetOwningConnection(new TNLConnection());
+            player.SetCurrentVehicleForTests(playerVehicle);
+            player.SetMap(map);
+            var sendPackets = SectorMap.SendGroupReactionCall;
+            SectorMap.SendGroupReactionCall = false;
+            try
+            {
+                TriggerManager.Instance.CheckTriggersForPlayer(player);
+                Assert.AreEqual(10f, playerVehicle.Velocity.X, 0.001f, "a player ramp leaves server velocity for the client packet");
+            }
+            finally
+            {
+                SectorMap.SendGroupReactionCall = sendPackets;
+            }
+
+            now += 50;
+            NpcTicker.Tick(map, now, 0.05f);
+            manager.Tick(now, 0.05f);
+            var boosted = SpeedOf(vehicle.Velocity);
+            var carSpeed = SpeedOf(manager.BrainForTests(vehicle).Car.Velocity);
+            Assert.AreEqual(magnitude, boosted, 0.05f, "reaction 24 replace must be the published velocity");
+            Assert.AreEqual(magnitude, carSpeed, 0.05f, "the sim car must take the same velocity");
+
+            now += 50;
+            NpcTicker.Tick(map, now, 0.05f);
+            manager.Tick(now, 0.05f);
+            var kept = SpeedOf(vehicle.Velocity);
+            Assert.IsTrue(kept > 30f,
+                $"the next publish must keep the ramp, not the pre-boost cruise {cruise:F2} (kept={kept:F2})");
+            Assert.IsTrue(kept < magnitude + magnitude,
+                $"a second tick inside the ramp must not stack (kept={kept:F2})");
+            SectorMap.SendGroupReactionCall = false;
+            try
+            {
+                TriggerManager.Instance.CheckTriggersForPlayer(player);
+                Assert.AreEqual(10f, playerVehicle.Velocity.X, 0.001f, "the same ramp must not boost the player a second time on the server");
+            }
+            finally
+            {
+                SectorMap.SendGroupReactionCall = true;
+            }
+            Console.WriteLine(
+                $"sim-npc reaction=24 mode=replace cruise={cruise:F3} boosted={boosted:F3} next={kept:F3} playerServer=10.000 boostedOnce=1");
+        }
+        finally
+        {
+            NpcVehicleSimControl.TrySimDrive = null;
+            TriggerManager.Instance.ClearAllForTests();
+        }
+    }
+
+    [TestMethod]
+    public void Tick_BoostRamp_ReplaceBelowTheCarSpeedSticksOnTheCar()
+    {
+        TriggerManager.Instance.ClearAllForTests();
+        try
+        {
+            var map = CreateFieldMap(8514);
+            SeedPath(map, PathCoid, waitTimeMs: 0,
+                new Vector3(100f, 0f, 100f), new Vector3(400f, 0f, 100f));
+            var vehicle = PlacePathNpcVehicle(map, new Vector3(100f, 0f, 100f), PathCoid);
+            ((CloneBaseVehicle)vehicle.CloneBaseObject).SimpleObjectSpecific.Mass = 1200f;
+            var manager = new NpcVehicleSimManager();
+            NpcVehicleSimControl.TrySimDrive = manager.TryAdopt;
+
+            long now = 0;
+            var cruise = 0f;
+            for (var i = 0; i < 400 && cruise < 2f; i++)
+            {
+                now += 50;
+                NpcTicker.Tick(map, now, 0.05f);
+                manager.Tick(now, 0.05f);
+                cruise = SpeedOf(vehicle.Velocity);
+            }
+
+            Assert.AreEqual(1, manager.ActiveVehicleCount);
+            Assert.IsTrue(cruise > 2f, $"the sim NPC must be driving before the ramp (speed={cruise:F2})");
+
+            const int fastVar = 87;
+            const float fast = 35f;
+            PlaceReplaceRamp(map, vehicle, 85140, 85141, fastVar, fast, "l0_var_boost_scav-ramp");
+            now += 50;
+            NpcTicker.Tick(map, now, 0.05f);
+            manager.Tick(now, 0.05f);
+            var boosted = SpeedOf(vehicle.Velocity);
+            Assert.AreEqual(fast, boosted, 0.05f);
+            Assert.AreEqual(fast, SpeedOf(manager.BrainForTests(vehicle).Car.Velocity), 0.05f);
+
+            const int slowVar = 88;
+            const float slower = 20f;
+            PlaceReplaceRamp(map, vehicle, 85142, 85143, slowVar, slower, "l0_var_boost_slower");
+            now += 50;
+            NpcTicker.Tick(map, now, 0.05f);
+            manager.Tick(now, 0.05f);
+            var replaced = SpeedOf(vehicle.Velocity);
+            var carSpeed = SpeedOf(manager.BrainForTests(vehicle).Car.Velocity);
+            Assert.AreEqual(slower, replaced, 0.05f, "a replace below the current speed must publish that speed");
+            Assert.AreEqual(slower, carSpeed, 0.05f, "the sim car must take a slower replace, not keep the faster velocity");
+
+            now += 50;
+            NpcTicker.Tick(map, now, 0.05f);
+            manager.Tick(now, 0.05f);
+            var kept = SpeedOf(vehicle.Velocity);
+            Assert.IsTrue(kept < fast - 5f,
+                $"the next publish must not restore the pre-replace speed {boosted:F2} (kept={kept:F2})");
+            Assert.IsTrue(kept > cruise,
+                $"the slower replace must still be above the pre-ramp cruise {cruise:F2} (kept={kept:F2})");
+            Console.WriteLine(
+                $"sim-npc reaction=24 mode=replace cruise={cruise:F3} boosted={boosted:F3} replaced={replaced:F3} next={kept:F3}");
+        }
+        finally
+        {
+            NpcVehicleSimControl.TrySimDrive = null;
+            TriggerManager.Instance.ClearAllForTests();
+        }
+    }
+
+    private static void PlaceReplaceRamp(
+        SectorMap map, Vehicle vehicle, int reactionCoid, int triggerCoid, int varId, float magnitude, string varName)
+    {
+        map.MapData.Variables[varId] = Variable.CreateForTests(
+            varId, LogicVariableStore.TypeConstant, magnitude, magnitude, varName);
+        var reaction = new Reaction(new ReactionTemplate
+        {
+            COID = reactionCoid,
+            Name = varName,
+            ReactionType = ReactionType.Boost,
+            ActOnActivator = true,
+            GenericVar1 = varId,
+            GenericVar3 = 0,
+        });
+        reaction.SetCoid(reactionCoid, false);
+        reaction.SetMap(map);
+        var triggerTemplate = new TriggerTemplate
+        {
+            COID = triggerCoid,
+            Name = varName,
+            TargetType = TriggerTargetType.Vehicles,
+            Scale = 80f,
+            DoCollision = true,
+            ActivationCount = -1,
+        };
+        triggerTemplate.Reactions.Add(reactionCoid);
+        var trigger = new Trigger(triggerTemplate);
+        trigger.SetCoid(triggerCoid, false);
+        trigger.Position = vehicle.Position;
+        trigger.Scale = 80f;
+        trigger.SetMap(map);
+    }
+
+    private static float SpeedOf(Vector3 velocity)
+        => MathF.Sqrt((velocity.X * velocity.X) + (velocity.Y * velocity.Y) + (velocity.Z * velocity.Z));
 }
